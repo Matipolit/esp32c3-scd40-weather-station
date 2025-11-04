@@ -11,12 +11,24 @@ use log::info;
 use esp_idf_hal::delay::Ets;
 use scd4x::Scd4x;
 
-use esp32_nimble::{
-    enums::{ConnMode, DiscMode},
-    BLEAdvertisementData, BLEDevice,
-};
+// use esp32_nimble::{
+//     enums::{ConnMode, DiscMode},
+//     BLEAdvertisementData, BLEDevice,
+// };
 
-const SCD40_I2C_ADDRESS: u8 = 0x62;
+use esp_idf_svc::eventloop::EspSystemEventLoop;
+use esp_idf_svc::mqtt::client::{EspMqttClient, MqttClientConfiguration, QoS};
+use esp_idf_svc::nvs::EspDefaultNvsPartition;
+use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi};
+
+// WiFi Configuration - Loaded from .env file at compile time
+const WIFI_SSID: &str = env!("WIFI_SSID");
+const WIFI_PASSWORD: &str = env!("WIFI_PASSWORD");
+
+// MQTT Configuration - Loaded from .env file at compile time
+const MQTT_BROKER_URL: &str = env!("MQTT_BROKER_URL");
+
+const MQTT_TOPIC_BINARY: &str = "sensors/scd40/binary";
 
 fn blink_led(
     led: &mut PinDriver<'_, esp_idf_hal::gpio::Gpio8, esp_idf_hal::gpio::Output>,
@@ -28,6 +40,49 @@ fn blink_led(
         led.set_high().ok();
         FreeRtos::delay_ms(200);
     }
+}
+
+fn connect_wifi(wifi: &mut BlockingWifi<EspWifi<'static>>) -> Result<()> {
+    info!("Connecting to WiFi with SSID: {}", WIFI_SSID);
+
+    wifi.start()?;
+    wifi.connect()?;
+    wifi.wait_netif_up()?;
+
+    let ip_info = wifi.wifi().sta_netif().get_ip_info()?;
+
+    info!("✓Connected to WiFi!");
+    info!(" IP Address:  {}", ip_info.ip);
+    info!(" Gateway:     {}", ip_info.subnet.gateway);
+    info!(" Subnet Mask: {}", ip_info.subnet.mask);
+    Ok(())
+}
+
+// Binary payload format version
+const PAYLOAD_VERSION: u8 = 1;
+
+/// Creates a compact binary payload from sensor data
+///
+/// Format (8 bytes total):
+/// - Byte 0: Version (1)
+/// - Byte 1: Reserved/Flags (0)
+/// - Bytes 2-3: CO2 in ppm (u16, big-endian, range 0-65535)
+/// - Bytes 4-5: Temperature in 0.01°C (i16, big-endian, e.g., 2550 = 25.50°C)
+/// - Bytes 6-7: Humidity in 0.01% (u16, big-endian, e.g., 4523 = 45.23%)
+fn create_binary_payload(co2: u16, temperature: f32, humidity: f32) -> [u8; 8] {
+    let temp_scaled = (temperature * 100.0) as i16;
+    let hum_scaled = (humidity * 100.0) as u16;
+
+    [
+        PAYLOAD_VERSION,            // Version
+        0,                          // Reserved/flags
+        (co2 >> 8) as u8,           // CO2 high byte
+        (co2 & 0xFF) as u8,         // CO2 low byte
+        (temp_scaled >> 8) as u8,   // Temperature high byte
+        (temp_scaled & 0xFF) as u8, // Temperature low byte
+        (hum_scaled >> 8) as u8,    // Humidity high byte
+        (hum_scaled & 0xFF) as u8,  // Humidity low byte
+    ]
 }
 
 fn main() -> Result<()> {
@@ -123,44 +178,82 @@ fn main() -> Result<()> {
             info!("║ Humidity:    {:.2} %         ", data.humidity);
             info!("╚════════════════════════════════╝");
 
-            // Setup BLE advertising
-            let ble_device = BLEDevice::take();
-            let ble_advertising = ble_device.get_advertising();
+            // Initialize Wifi
+            let sys_loop = EspSystemEventLoop::take()?;
+            let nvs = EspDefaultNvsPartition::take()?;
 
-            // Prepare manufacturer data with ID prefix
-            let mfg_id: u16 = 0x004C; // Apple ID (you can use any ID)
-            let mut payload = [0u8; 6];
+            let mut wifi = BlockingWifi::wrap(
+                EspWifi::new(peripherals.modem, sys_loop.clone(), Some(nvs))?,
+                sys_loop,
+            )?;
 
-            // Prepend manufacturer ID (little-endian)
-            payload[0] = (mfg_id & 0xFF) as u8;
-            payload[1] = ((mfg_id >> 8) & 0xFF) as u8;
+            wifi.set_configuration(&Configuration::Client(ClientConfiguration {
+                ssid: WIFI_SSID.try_into().unwrap(),
+                password: WIFI_PASSWORD.try_into().unwrap(),
+                auth_method: esp_idf_svc::wifi::AuthMethod::WPA2Personal,
+                ..Default::default()
+            }))?;
 
-            // Then add sensor data
-            payload[2] = (data.co2 >> 8) as u8;
-            payload[3] = (data.co2 & 0xFF) as u8;
-            payload[4] = data.temperature as u8;
-            payload[5] = data.humidity as u8;
-
-            info!(
-                "Payload: {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
-                payload[0], payload[1], payload[2], payload[3], payload[4], payload[5]
-            );
-            // Create advertisement data for legacy advertising
-            let mut ad_data = BLEAdvertisementData::new();
-            ad_data.name("SCD40-BLE");
-            ad_data.manufacturer_data(&payload);
-
-            // Configure and start standard (legacy) advertising
-            {
-                ble_advertising.lock().set_data(&mut ad_data).unwrap();
-                match ble_advertising.lock().start() {
-                    Ok(_) => info!("✓ BLE Standard Advertisement started"),
-                    Err(e) => bail!("✗ Failed to start BLE Standard Advertisement: {:?}", e),
+            match connect_wifi(&mut wifi) {
+                Ok(_) => {
+                    info!("Connected to WiFi");
+                }
+                Err(err) => {
+                    blink_led(&mut led, 3);
+                    bail!("✗ Failed to connect to WiFi: {:?}", err);
                 }
             }
 
-            // Keep advertising for a bit
-            FreeRtos::delay_ms(10000);
+            let mqtt_config = MqttClientConfiguration::default();
+
+            let (mut mqtt_client, mut mqtt_conn) =
+                EspMqttClient::new(MQTT_BROKER_URL, &mqtt_config)?;
+
+            info!("✓ MQTT client created, attempting to connect...");
+
+            std::thread::spawn(move || {
+                while let Ok(event) = mqtt_conn.next() {
+                    match event.payload() {
+                        esp_idf_svc::mqtt::client::EventPayload::Connected(_) => {
+                            info!("✓ MQTT connected to broker")
+                        }
+                        esp_idf_svc::mqtt::client::EventPayload::Disconnected => {
+                            info!("✗ MQTT disconnected")
+                        }
+                        esp_idf_svc::mqtt::client::EventPayload::Error(err) => {
+                            info!("✗ MQTT error: {:?}", err)
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            FreeRtos::delay_ms(2000);
+
+            info!("Publishing sensor data to MQTT...");
+
+            let binary_payload = create_binary_payload(data.co2, data.temperature, data.humidity);
+
+            info!(
+                "Binary payload (8 bytes): {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
+                binary_payload[0],
+                binary_payload[1],
+                binary_payload[2],
+                binary_payload[3],
+                binary_payload[4],
+                binary_payload[5],
+                binary_payload[6],
+                binary_payload[7]
+            );
+
+            match mqtt_client.publish(MQTT_TOPIC_BINARY, QoS::AtLeastOnce, false, &binary_payload) {
+                Ok(_) => info!("✓ Binary payload published successfully"),
+                Err(e) => info!("⚠ Failed to publish binary payload: {}", e),
+            }
+
+            FreeRtos::delay_ms(2000);
+
+            info!("✓ MQTT message published successfully");
         }
         Err(e) => {
             // Blink LED twice on error
